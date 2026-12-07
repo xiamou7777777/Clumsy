@@ -2,9 +2,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <winsock2.h>
 #include <Windows.h>
 #include "iup.h"
 #include "common.h"
+#include "process_filter.h"
+#include "process_picker.h"
 
 // ! the order decides which module get processed first
 Module* modules[MODULE_CNT] = {
@@ -25,6 +28,17 @@ static Ihandle *dialog, *topFrame, *bottomFrame;
 static Ihandle *statusLabel;
 static Ihandle *filterText, *filterButton;
 Ihandle *filterSelectList;
+static Ihandle *processSummary, *chooseProcessButton, *manualModeButton;
+static ProcessEntry selectedProcess;
+static BOOL filtering;
+static DWORD processPid;
+static HANDLE processTarget;
+static char *manualFilter;
+static int manualPreset;
+
+static const char *manualNotice =
+    "NOTICE: When capturing localhost (loopback) packets, you CAN'T include inbound criteria.\n"
+    "Filters like 'udp' need to be 'udp and outbound' to work. See readme for more info.";
 // timer to update icons
 static Ihandle *stateIcon;
 static Ihandle *timer;
@@ -38,6 +52,9 @@ static int uiTimerCb(Ihandle *ih);
 static int uiTimeoutCb(Ihandle *ih);
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state);
 static int uiFilterTextCb(Ihandle *ih);
+static int uiChooseProcessCb(Ihandle *ih);
+static int uiManualModeCb(Ihandle *ih);
+static BOOL pollActiveProcessFilter(void);
 static void uiSetupModule(Module *module, Ihandle *parent);
 
 // serializing config files using a stupid custom format
@@ -121,7 +138,7 @@ EAT_SPACE:  while (isspace(*current)) { ++current; }
 
 void init(int argc, char* argv[]) {
     UINT ix;
-    Ihandle *topVbox, *bottomVbox, *dialogVBox, *controlHbox;
+    Ihandle *topVbox, *bottomVbox, *dialogVBox, *controlHbox, *processHbox;
     Ihandle *noneIcon, *doingIcon, *errorIcon;
     char* arg_value = NULL;
 
@@ -130,15 +147,21 @@ void init(int argc, char* argv[]) {
 
     // iup inits
     IupOpen(&argc, &argv);
+    IupSetGlobal("UTF8MODE", "YES");
 
     // this is so easy to get wrong so it's pretty worth noting in the program
-    statusLabel = IupLabel("NOTICE: When capturing localhost (loopback) packets, you CAN'T include inbound criteria.\n"
-        "Filters like 'udp' need to be 'udp and outbound' to work. See readme for more info.");
+    statusLabel = IupLabel(manualNotice);
     IupSetAttribute(statusLabel, "EXPAND", "HORIZONTAL");
     IupSetAttribute(statusLabel, "PADDING", "8x8");
 
     topFrame = IupFrame(
         topVbox = IupVbox(
+            processHbox = IupHbox(
+                chooseProcessButton = IupButton("Choose process...", NULL),
+                processSummary = IupLabel("Manual filter active"),
+                manualModeButton = IupButton("Manual filter", NULL),
+                NULL
+            ),
             filterText = IupText(NULL),
             controlHbox = IupHbox(
                 stateIcon = IupLabel(NULL),
@@ -166,6 +189,17 @@ void init(int argc, char* argv[]) {
 
     IupSetAttribute(topFrame, "TITLE", "Filtering");
     IupSetAttribute(topFrame, "EXPAND", "HORIZONTAL");
+    IupSetAttribute(processHbox, "ALIGNMENT", "ACENTER");
+    IupSetAttribute(processHbox, "GAP", "6");
+    IupSetAttribute(processSummary, "EXPAND", "HORIZONTAL");
+    IupSetAttribute(processSummary, "ELLIPSIS", "YES");
+    IupSetAttribute(chooseProcessButton, "PADDING", "8x");
+    IupSetAttribute(manualModeButton, "PADDING", "8x");
+    IupSetAttribute(manualModeButton, "ACTIVE", "NO");
+    IupSetAttribute(chooseProcessButton, "TIP", "Search running apps and background processes by name or PID.");
+    IupSetAttribute(manualModeButton, "TIP", "Clear the process target and restore the manual filter.");
+    IupSetCallback(chooseProcessButton, "ACTION", uiChooseProcessCb);
+    IupSetCallback(manualModeButton, "ACTION", uiManualModeCb);
     IupSetAttribute(filterText, "EXPAND", "HORIZONTAL");
     IupSetCallback(filterText, "VALUECHANGED_CB", (Icallback)uiFilterTextCb);
     IupSetAttribute(filterButton, "PADDING", "8x");
@@ -230,7 +264,7 @@ void init(int argc, char* argv[]) {
         )
     );
 
-    IupSetAttribute(dialog, "TITLE", "clumsy " CLUMSY_VERSION);
+    IupSetAttribute(dialog, "TITLE", "clumsy " CLUMSY_VERSION " - Process Picker");
     IupSetAttribute(dialog, "SIZE", "480x"); // add padding manually to width
     IupSetAttribute(dialog, "RESIZE", "NO");
     IupSetCallback(dialog, "SHOW_CB", (Icallback)uiOnDialogShow);
@@ -271,11 +305,13 @@ void startup() {
 }
 
 void cleanup() {
-
     IupDestroy(timer);
     if (timeout) {
         IupDestroy(timeout);
     }
+    if (filtering) divertStop();
+    if (processTarget) CloseHandle(processTarget);
+    free(manualFilter);
 
     IupClose();
     endTimePeriod(); // try close if not closing
@@ -283,7 +319,139 @@ void cleanup() {
 
 // ui logics
 void showStatus(const char *line) {
-    IupStoreAttribute(statusLabel, "TITLE", line); 
+    const char *current = IupGetAttribute(statusLabel, "TITLE");
+    if (!current || strcmp(current, line) != 0)
+        IupSetStrAttribute(statusLabel, "TITLE", line);
+}
+
+static BOOL processTargetIsAlive(void) {
+    return processTarget && WaitForSingleObject(processTarget, 0) == WAIT_TIMEOUT;
+}
+
+static void showProcessFilter(const char *value) {
+    const char *current = IupGetAttribute(filterText, "VALUE");
+    if (!current || strcmp(current, value) != 0)
+        IupSetStrAttribute(filterText, "VALUE", value);
+}
+
+static void updateFilterControls(void) {
+    IupSetAttribute(chooseProcessButton, "ACTIVE", filtering ? "NO" : "YES");
+    IupSetAttribute(manualModeButton, "ACTIVE", filtering || !processPid ? "NO" : "YES");
+    IupSetAttribute(filterSelectList, "ACTIVE", filtering || processPid ? "NO" : "YES");
+    IupSetAttribute(filterText, "ACTIVE", filtering && !processPid ? "NO" : "YES");
+    IupSetAttribute(filterText, "READONLY", processPid ? "YES" : "NO");
+    IupSetAttribute(filterButton, "ACTIVE", !filtering && processPid && !processTargetIsAlive() ? "NO" : "YES");
+}
+
+static void updateProcessSummary(void) {
+    char exe[MAX_PATH * 4], label[MAX_PATH * 4 + 64];
+    if (!processPid) {
+        IupSetAttribute(processSummary, "TITLE", "Manual filter active");
+        IupSetAttribute(processSummary, "TIP", NULL);
+        return;
+    }
+    if (!WideCharToMultiByte(CP_UTF8, 0, selectedProcess.name, -1, exe, sizeof(exe), NULL, NULL))
+        strcpy(exe, "(process)");
+    snprintf(label, sizeof(label), "%s (PID %lu)%s", exe, processPid,
+        processTargetIsAlive() ? "" : " - exited");
+    IupSetStrAttribute(processSummary, "TITLE", label);
+    IupSetStrAttribute(processSummary, "TIP", label);
+}
+
+static void showProcessStatus(BOOL running, unsigned endpointCount) {
+    char message[MSG_BUFSIZE];
+    if (endpointCount) {
+        snprintf(message, sizeof(message), "PID %lu: %u filter entries. %s", processPid,
+            endpointCount, running ? "Weak-network effects apply to matching packets." :
+            "Click Start and enable an effect below.");
+    } else {
+        snprintf(message, sizeof(message), "PID %lu: no eligible connections. %s", processPid,
+            running ? "Watching for connections." : "Start to watch for connections.");
+    }
+    showStatus(message);
+}
+
+static void previewProcessFilter(void) {
+    char *value;
+    unsigned endpointCount = 0;
+    updateProcessSummary();
+    if (!processTargetIsAlive()) {
+        showProcessFilter("false");
+        showStatus("Target unavailable. Choose a running process.");
+        return;
+    }
+    value = processFilterBuild(processPid, &endpointCount);
+    if (!value) {
+        showProcessFilter("false");
+        showStatus("Cannot read target connections. No traffic will be affected.");
+        return;
+    }
+    if (processTargetIsAlive()) {
+        showProcessFilter(value);
+        showProcessStatus(FALSE, endpointCount);
+    } else {
+        showProcessFilter("false");
+        updateProcessSummary();
+        showStatus("Target exited. Choose a running process.");
+    }
+    free(value);
+}
+
+static int uiChooseProcessCb(Ihandle *ih) {
+    ProcessEntry entry;
+    HANDLE target;
+    UNREFERENCED_PARAMETER(ih);
+    if (filtering) return IUP_DEFAULT;
+    if (!processPickerChoose((HWND)IupGetAttribute(dialog, "HWND"), processPid ? &selectedProcess : NULL, &entry)) {
+        if (processPid && !processTargetIsAlive()) previewProcessFilter();
+        updateFilterControls();
+        return IUP_DEFAULT;
+    }
+
+    target = processEntryOpen(&entry);
+    if (!target) {
+        if (processPid && !processTargetIsAlive()) previewProcessFilter();
+        updateFilterControls();
+        showStatus("That process exited or could not be opened. The target was not changed.");
+        return IUP_DEFAULT;
+    }
+    if (!processPid) {
+        const char *value = IupGetAttribute(filterText, "VALUE");
+        if (!value) value = "";
+        manualFilter = malloc(strlen(value) + 1);
+        if (!manualFilter) {
+            CloseHandle(target);
+            showStatus("Not enough memory to select a process.");
+            return IUP_DEFAULT;
+        }
+        strcpy(manualFilter, value);
+        manualPreset = IupGetInt(filterSelectList, "VALUE");
+    }
+    if (processTarget) CloseHandle(processTarget);
+    selectedProcess = entry;
+    processPid = entry.pid;
+    processTarget = target;
+    previewProcessFilter();
+    updateFilterControls();
+    return IUP_DEFAULT;
+}
+
+static int uiManualModeCb(Ihandle *ih) {
+    UNREFERENCED_PARAMETER(ih);
+    if (filtering || !processPid) return IUP_DEFAULT;
+    if (processTarget) CloseHandle(processTarget);
+    processTarget = NULL;
+    processPid = 0;
+    if (manualFilter) {
+        IupSetStrAttribute(filterText, "VALUE", manualFilter);
+        IupSetInt(filterSelectList, "VALUE", manualPreset);
+        free(manualFilter);
+        manualFilter = NULL;
+    }
+    updateProcessSummary();
+    updateFilterControls();
+    showStatus(manualNotice);
+    return IUP_DEFAULT;
 }
 
 // in fact only 32bit binary would run on 64 bit os
@@ -359,18 +527,31 @@ static int uiOnDialogShow(Ihandle *ih, int state) {
 
 static int uiStartCb(Ihandle *ih) {
     char buf[MSG_BUFSIZE];
+    int started;
     UNREFERENCED_PARAMETER(ih);
-    if (divertStart(IupGetAttribute(filterText, "VALUE"), buf) == 0) {
+    if (filtering) return IUP_DEFAULT;
+    if (processPid) {
+        if (!processTargetIsAlive()) {
+            previewProcessFilter();
+            updateFilterControls();
+            return IUP_DEFAULT;
+        }
+        started = divertStartProcess(processPid, processTarget, buf);
+    } else {
+        started = divertStart(IupGetAttribute(filterText, "VALUE"), buf);
+    }
+    if (!started) {
         showStatus(buf);
         return IUP_DEFAULT;
     }
 
-    // successfully started
-    showStatus("Started filtering. Enable functionalities to take effect.");
-    IupSetAttribute(filterText, "ACTIVE", "NO");
+    filtering = TRUE;
+    updateFilterControls();
     IupSetAttribute(filterButton, "TITLE", "Stop");
     IupSetCallback(filterButton, "ACTION", uiStopCb);
     IupSetAttribute(timer, "RUN", "YES");
+    if (processPid) pollActiveProcessFilter();
+    else showStatus("Started filtering. Enable functionalities to take effect.");
 
     return IUP_DEFAULT;
 }
@@ -378,19 +559,19 @@ static int uiStartCb(Ihandle *ih) {
 static int uiStopCb(Ihandle *ih) {
     int ix;
     UNREFERENCED_PARAMETER(ih);
-    
+    if (!filtering) return IUP_DEFAULT;
+
     // try stopping
     IupSetAttribute(filterButton, "ACTIVE", "NO");
-    IupFlush(); // flush to show disabled state
+    IupSetAttribute(timer, "RUN", "NO");
     divertStop();
+    filtering = FALSE;
 
-    IupSetAttribute(filterText, "ACTIVE", "YES");
     IupSetAttribute(filterButton, "TITLE", "Start");
-    IupSetAttribute(filterButton, "ACTIVE", "YES");
     IupSetCallback(filterButton, "ACTION", uiStartCb);
+    updateFilterControls();
 
     // stop timer and clean up icons
-    IupSetAttribute(timer, "RUN", "NO");
     for (ix = 0; ix < MODULE_CNT; ++ix) {
         modules[ix]->processTriggered = 0; // use = here since is threads already stopped
         IupSetAttribute(modules[ix]->iconHandle, "IMAGE", "none_icon");
@@ -398,7 +579,8 @@ static int uiStopCb(Ihandle *ih) {
     sendState = SEND_STATUS_NONE;
     IupSetAttribute(stateIcon, "IMAGE", "none_icon");
 
-    showStatus("Stopped. To begin again, edit criteria and click Start.");
+    if (processPid) previewProcessFilter();
+    else showStatus("Stopped. To begin again, edit criteria and click Start.");
     return IUP_DEFAULT;
 }
 
@@ -417,9 +599,36 @@ static int uiToggleControls(Ihandle *ih, int state) {
     return IUP_DEFAULT;
 }
 
+static BOOL pollActiveProcessFilter(void) {
+    BOOL processExited = FALSE;
+    unsigned endpointCount = 0;
+    char *value = divertGetProcessFilter(&endpointCount, &processExited);
+    if (processExited || !processTargetIsAlive()) {
+        free(value);
+        uiStopCb(filterButton);
+        showStatus("Target exited. Filtering stopped; choose a running process.");
+        return FALSE;
+    }
+    if (value) {
+        showProcessFilter(value);
+        showProcessStatus(TRUE, endpointCount);
+    } else {
+        showProcessFilter("false");
+        showStatus("Current process filter unavailable. Waiting for refresh.");
+    }
+    free(value);
+    return TRUE;
+}
+
 static int uiTimerCb(Ihandle *ih) {
     int ix;
     UNREFERENCED_PARAMETER(ih);
+    if (processPid && !pollActiveProcessFilter()) return IUP_DEFAULT;
+    if (filtering && !divertIsRunning()) {
+        uiStopCb(filterButton);
+        showStatus("Packet capture stopped unexpectedly. No traffic is being modified.");
+        return IUP_DEFAULT;
+    }
     for (ix = 0; ix < MODULE_CNT; ++ix) {
         if (modules[ix]->processTriggered) {
             IupSetAttribute(modules[ix]->iconHandle, "IMAGE", "doing_icon");
@@ -456,7 +665,7 @@ static int uiTimeoutCb(Ihandle *ih) {
 static int uiListSelectCb(Ihandle *ih, char *text, int item, int state) {
     UNREFERENCED_PARAMETER(text);
     UNREFERENCED_PARAMETER(ih);
-    if (state == 1) {
+    if (!filtering && !processPid && state == 1 && item > 0 && (UINT)item <= filtersSize) {
         IupSetAttribute(filterText, "VALUE", filters[item-1].filterValue);
     }
     return IUP_DEFAULT;
@@ -465,7 +674,7 @@ static int uiListSelectCb(Ihandle *ih, char *text, int item, int state) {
 static int uiFilterTextCb(Ihandle *ih)  {
     UNREFERENCED_PARAMETER(ih);
     // unselect list
-    IupSetAttribute(filterSelectList, "VALUE", "0");
+    if (!processPid) IupSetAttribute(filterSelectList, "VALUE", "0");
     return IUP_DEFAULT;
 }
 

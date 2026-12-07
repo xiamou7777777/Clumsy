@@ -1,0 +1,88 @@
+# Build from the Clumsy source directory with WinLibs/MSYS2 MinGW-w64 on PATH.
+SHELL := cmd.exe
+.SHELLFLAGS := /d /c
+.DEFAULT_GOAL := package
+.DELETE_ON_ERROR:
+
+CC = gcc
+WINDRES = windres
+IUP := external/iup-3.30_Win64_mingw6_lib
+WINDIVERT := external/WinDivert-2.2.0-A
+WINDIVERT_BIN := $(WINDIVERT)/x64
+WINDIVERT_LIB := $(WINDIVERT_BIN)/WinDivert.lib
+INTERMEDIATE := build/process-x64
+PACKAGE := ../dist/clumsy-process-picker-x64
+
+ifeq ($(filter x86_64-w64-mingw32,$(shell $(CC) -dumpmachine)),)
+$(error x86_64-w64-mingw32 GCC must be installed and on PATH)
+endif
+
+CPPFLAGS += -DNDEBUG -DX64 -I$(WINDIVERT)/include -I$(IUP)/include
+CFLAGS += -std=gnu11 -O2
+# The bundled MinGW 6 IUP library uses legacy msvcrt exports, not UCRT.
+CRT := -mcrtdll=msvcrt-os
+LIBS := $(IUP)/libiup.a $(WINDIVERT_LIB)
+WINLIBS := -liphlpapi -lcomctl32 -lwinmm -lws2_32 -lgdi32 -lcomdlg32 -luuid -lole32 -lshell32 -lversion
+SOURCES := $(wildcard src/*.c)
+HEADERS := $(wildcard src/*.h $(IUP)/include/*.h) $(WINDIVERT)/include/windivert.h
+RESOURCE := $(INTERMEDIATE)/clumsy-res.o
+RESOURCE_INPUTS := etc/clumsy.rc etc/process_picker_ids.h etc/clumsy64.manifest etc/clumsy-icon.ico
+FILTER_TEST_SOURCES := tests/test_process_filter.c src/process_filter.c
+CAPTURE_TEST_SOURCES := tests/test_process_capture.c src/divert.c src/packet.c
+INVENTORY_TEST_SOURCES := tests/test_process_inventory.c src/process_inventory.c
+PICKER_TEST_SOURCES := tests/test_process_picker.c src/process_picker.c
+MANUAL_CAPTURE_SOURCES := docs/capture_manual.c $(filter-out src/divert.c src/elevate.c src/main.c src/process_filter.c src/process_inventory.c,$(SOURCES))
+TEST_FLAGS := $(CPPFLAGS) $(CFLAGS) $(CRT) -UNDEBUG -Isrc -static
+
+# CMD's built-in mkdir/copy require Windows path separators.
+winpath = $(subst /,\,$(1))
+
+.PHONY: package test manual-captures
+package: $(INTERMEDIATE)/clumsy.exe
+	@if not exist "$(call winpath,$(PACKAGE))" mkdir "$(call winpath,$(PACKAGE))"
+	@copy /Y "$(call winpath,$<)" "$(call winpath,$(PACKAGE)/clumsy.exe)" >nul
+	@copy /Y "$(call winpath,$(WINDIVERT_BIN)/WinDivert.dll)" "$(call winpath,$(PACKAGE)/WinDivert.dll)" >nul
+	@copy /Y "$(call winpath,$(WINDIVERT_BIN)/WinDivert64.sys)" "$(call winpath,$(PACKAGE)/WinDivert64.sys)" >nul
+	@copy /Y LICENSE "$(call winpath,$(PACKAGE)/LICENSE-Clumsy.txt)" >nul
+	@copy /Y "$(call winpath,$(WINDIVERT)/LICENSE)" "$(call winpath,$(PACKAGE)/LICENSE-WinDivert.txt)" >nul
+	@copy /Y PROCESS-MODE.zh-CN.md "$(call winpath,$(PACKAGE)/PROCESS-MODE.zh-CN.md)" >nul
+	@if not exist "$(call winpath,$(PACKAGE)/config.txt)" copy /Y etc\config.txt "$(call winpath,$(PACKAGE)/config.txt)" >nul
+	@echo Built $(call winpath,$(PACKAGE)/clumsy.exe)
+
+test: $(INTERMEDIATE)/test_process_filter.exe $(INTERMEDIATE)/test_process_capture.exe $(INTERMEDIATE)/test_process_inventory.exe $(INTERMEDIATE)/test_process_picker.exe $(INTERMEDIATE)/WinDivert.dll
+	@$(call winpath,$(INTERMEDIATE)/test_process_filter.exe)
+	@$(call winpath,$(INTERMEDIATE)/test_process_capture.exe)
+	@$(call winpath,$(INTERMEDIATE)/test_process_inventory.exe)
+	@$(call winpath,$(INTERMEDIATE)/test_process_picker.exe)
+
+# Render only app-owned demo windows on an isolated, unshown desktop. No network engine.
+manual-captures: $(INTERMEDIATE)/capture_manual.exe $(INTERMEDIATE)/WinDivert.dll
+	@copy /Y etc\config.txt "$(call winpath,$(INTERMEDIATE)/config.txt)" >nul
+	@$(call winpath,$(INTERMEDIATE)/capture_manual.exe) "$(INTERMEDIATE)"
+
+$(INTERMEDIATE)/capture_manual.exe: $(MANUAL_CAPTURE_SOURCES) src/main.c $(HEADERS) $(RESOURCE) $(LIBS) Makefile.win64
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CRT) -static -Wl,--wrap=__imp_DialogBoxParamW,--wrap=__imp_EndDialog $(MANUAL_CAPTURE_SOURCES) $(RESOURCE) $(LIBS) $(WINLIBS) -o $@
+
+$(INTERMEDIATE)/test_process_filter.exe: $(FILTER_TEST_SOURCES) $(HEADERS) $(WINDIVERT_LIB) Makefile.win64 | $(INTERMEDIATE)
+	$(CC) $(TEST_FLAGS) $(FILTER_TEST_SOURCES) $(WINDIVERT_LIB) -liphlpapi -lws2_32 -o $@
+
+$(INTERMEDIATE)/test_process_capture.exe: $(CAPTURE_TEST_SOURCES) $(HEADERS) $(WINDIVERT_LIB) Makefile.win64 | $(INTERMEDIATE)
+	$(CC) $(TEST_FLAGS) -DWINDIVERTEXPORT= -Wl,--wrap=__imp_GetOverlappedResult $(CAPTURE_TEST_SOURCES) $(WINDIVERT_LIB) -lws2_32 -o $@
+
+$(INTERMEDIATE)/test_process_inventory.exe: $(INVENTORY_TEST_SOURCES) $(HEADERS) Makefile.win64 | $(INTERMEDIATE)
+	$(CC) $(TEST_FLAGS) $(INVENTORY_TEST_SOURCES) -lshell32 -lversion -o $@
+
+$(INTERMEDIATE)/test_process_picker.exe: $(PICKER_TEST_SOURCES) $(HEADERS) $(RESOURCE) Makefile.win64
+	$(CC) $(TEST_FLAGS) -Wl,--wrap=__imp_DialogBoxParamW,--wrap=__imp_EndDialog $(PICKER_TEST_SOURCES) $(RESOURCE) -lcomctl32 -o $@
+
+$(INTERMEDIATE)/WinDivert.dll: $(WINDIVERT_BIN)/WinDivert.dll | $(INTERMEDIATE)
+	@copy /Y "$(call winpath,$<)" "$(call winpath,$@)" >nul
+
+$(INTERMEDIATE)/clumsy.exe: $(SOURCES) $(HEADERS) $(RESOURCE) $(LIBS) Makefile.win64
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CRT) -mwindows -static $(LDFLAGS) $(SOURCES) $(RESOURCE) $(LIBS) $(WINLIBS) -o $@
+
+$(RESOURCE): $(RESOURCE_INPUTS) Makefile.win64 | $(INTERMEDIATE)
+	$(WINDRES) -DNDEBUG -DX64 -I etc -i $< -O coff -o $@
+
+$(INTERMEDIATE):
+	@if not exist "$(call winpath,$@)" mkdir "$(call winpath,$@)"

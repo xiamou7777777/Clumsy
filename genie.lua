@@ -37,7 +37,7 @@ solution('clumsy')
     project('clumsy')
         language("C")
         files({'src/**.c', 'src/**.h'})
-        links({'WinDivert', 'iup', 'comctl32', 'Winmm', 'ws2_32'}) 
+        links({'WinDivert', 'iup', 'comctl32', 'Winmm', 'ws2_32', 'iphlpapi', 'shell32', 'version'})
         if string.match(_ACTION, '^vs') then -- only vs can include rc file in solution
             files({'./etc/clumsy.rc'})
         elseif _ACTION == MINGW_ACTION then

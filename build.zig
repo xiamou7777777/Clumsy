@@ -105,10 +105,12 @@ pub fn build(b: *std.build.Builder) void {
     exe.addCSourceFile("src/main.c", &.{""});
     exe.addCSourceFile("src/ood.c", &.{""});
     exe.addCSourceFile("src/packet.c", &.{""});
+    exe.addCSourceFile("src/process_filter.c", &.{""});
+    exe.addCSourceFile("src/process_inventory.c", &.{""});
+    exe.addCSourceFile("src/process_picker.c", &.{""});
     exe.addCSourceFile("src/reset.c", &.{""});
     exe.addCSourceFile("src/tamper.c", &.{""});
     exe.addCSourceFile("src/throttle.c", &.{""});
-    exe.addCSourceFile("src/utils.c", &.{""});
     exe.addCSourceFile("src/utils.c", &.{""});
 
     if (arch == .x86)
@@ -130,6 +132,9 @@ pub fn build(b: *std.build.Builder) void {
     exe.linkSystemLibrary("comctl32");
     exe.linkSystemLibrary("Winmm");
     exe.linkSystemLibrary("ws2_32");
+    exe.linkSystemLibrary("iphlpapi");
+    exe.linkSystemLibrary("shell32");
+    exe.linkSystemLibrary("version");
     exe.linkSystemLibrary("kernel32");
     exe.linkSystemLibrary("gdi32");
     exe.linkSystemLibrary("comdlg32");

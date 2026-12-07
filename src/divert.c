@@ -4,17 +4,24 @@
 #include <Ws2tcpip.h>
 #include "windivert.h"
 #include "common.h"
+#include "process_filter.h"
 #define DIVERT_PRIORITY 0
-#define MAX_PACKETSIZE 0xFFFF
-#define READ_TIME_PER_STEP 3
-// FIXME does this need to be larger then the time to process the list?
 #define CLOCK_WAITMS 40
+#define PROCESS_REFRESH_MS 500
 #define QUEUE_LEN 2 << 10
 #define QUEUE_TIME 2 << 9 
 
-static HANDLE divertHandle;
-static volatile short stopLooping;
-static HANDLE loopThread, clockThread, mutex;
+/* Manual mode uses one handle. Process mode has a permanent, send-only
+ * handle below the priority of the replaceable receive-only handle. */
+static HANDLE divertHandle = INVALID_HANDLE_VALUE;
+static HANDLE initialCapture = INVALID_HANDLE_VALUE;
+static HANDLE loopThread, clockThread, mutex, stopEvent, ioEvent;
+static HANDLE processTarget; /* Borrowed until divertStop returns. */
+static DWORD processPid;
+static UINT64 consumeGeneration; /* Protected by the module mutex. */
+static SRWLOCK filterLock = SRWLOCK_INIT;
+static char *processFilterText;
+static unsigned processEndpointCount;
 
 static DWORD divertReadLoop(LPVOID arg);
 static DWORD divertClockLoop(LPVOID arg);
@@ -77,57 +84,43 @@ void dumpPacket(char *buf, int len, PWINDIVERT_ADDRESS paddr) {
 #define dumpPacket(x, y, z)
 #endif
 
-int divertStart(const char *filter, char buf[]) {
-    int ix;
+static BOOL targetAlive(void) {
+    return processTarget && WaitForSingleObject(processTarget, 0) == WAIT_TIMEOUT;
+}
 
-    divertHandle = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, DIVERT_PRIORITY, 0);
-    if (divertHandle == INVALID_HANDLE_VALUE) {
-        DWORD lastError = GetLastError();
-        if (lastError == ERROR_INVALID_PARAMETER) {
-            strcpy(buf, "Failed to start filtering : filter syntax error.");
-        } else {
-            sprintf(buf, "Failed to start filtering : failed to open device (code:%lu).\n"
-                "Make sure you run clumsy as Administrator.", lastError);
-        }
-        return FALSE;
+BOOL divertIsRunning(void) {
+    return stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT;
+}
+
+static void publishProcessFilter(char *filter, unsigned count) {
+    AcquireSRWLockExclusive(&filterLock);
+    free(processFilterText);
+    processFilterText = filter;
+    processEndpointCount = filter ? count : 0;
+    ReleaseSRWLockExclusive(&filterLock);
+}
+
+char *divertGetProcessFilter(unsigned *endpointCount, BOOL *processExited) {
+    char *copy = NULL;
+    *endpointCount = 0;
+    *processExited = processTarget && !targetAlive();
+    if (*processExited) return _strdup("false");
+    AcquireSRWLockShared(&filterLock);
+    if (processFilterText) {
+        copy = _strdup(processFilterText);
+        if (copy) *endpointCount = processEndpointCount;
     }
-    LOG("Divert opened handle.");
+    ReleaseSRWLockShared(&filterLock);
+    return copy;
+}
 
-    WinDivertSetParam(divertHandle, WINDIVERT_PARAM_QUEUE_LENGTH, QUEUE_LEN);
-    WinDivertSetParam(divertHandle, WINDIVERT_PARAM_QUEUE_TIME, QUEUE_TIME);
-    LOG("WinDivert internal queue Len: %d, queue time: %d", QUEUE_LEN, QUEUE_TIME);
-
-    // init package link list
-    initPacketNodeList();
-
-    // reset module
-    for (ix = 0; ix < MODULE_CNT; ++ix) {
-        modules[ix]->lastEnabled = 0;
+static HANDLE openCapture(const char *filter, UINT64 flags) {
+    HANDLE capture = WinDivertOpen(filter, WINDIVERT_LAYER_NETWORK, DIVERT_PRIORITY, flags);
+    if (capture != INVALID_HANDLE_VALUE) {
+        WinDivertSetParam(capture, WINDIVERT_PARAM_QUEUE_LENGTH, QUEUE_LEN);
+        WinDivertSetParam(capture, WINDIVERT_PARAM_QUEUE_TIME, QUEUE_TIME);
     }
-
-    // kick off the loop
-    LOG("Creating threads and mutex...");
-    stopLooping = FALSE;
-    mutex = CreateMutex(NULL, FALSE, NULL);
-    if (mutex == NULL) {
-        sprintf(buf, "Failed to create mutex (%lu)", GetLastError());
-        return FALSE;
-    }
-
-    loopThread = CreateThread(NULL, 1, (LPTHREAD_START_ROUTINE)divertReadLoop, NULL, 0, NULL);
-    if (loopThread == NULL) {
-        sprintf(buf, "Failed to create recv loop thread (%lu)", GetLastError());
-        return FALSE;
-    }
-    clockThread = CreateThread(NULL, 1, (LPTHREAD_START_ROUTINE)divertClockLoop, NULL, 0, NULL);
-    if (clockThread == NULL) {
-        sprintf(buf, "Failed to create clock loop thread (%lu)", GetLastError());
-        return FALSE;
-    }
-
-    LOG("Threads created");
-
-    return TRUE;
+    return capture;
 }
 
 static int sendAllListPackets() {
@@ -149,6 +142,14 @@ static int sendAllListPackets() {
         pnode = popNode(tail->prev);
         sendLen = 0;
         assert(pnode != head);
+        /* Never release a previously buffered packet into a socket that
+         * another process may have acquired while the packet was delayed. */
+        if (processTarget && (!targetAlive() ||
+            (pnode->captureGeneration != consumeGeneration &&
+             !processFilterOwnsPacket(processPid, pnode->packet, pnode->packetLen, &pnode->addr)))) {
+            freeNode(pnode);
+            continue;
+        }
         // FIXME inbound injection on any kind of packet is failing with a very high percentage
         //       need to contact windivert auther and wait for next release
         if (!WinDivertSend(divertHandle, pnode->packet, pnode->packetLen, &sendLen, &(pnode->addr))) {
@@ -203,7 +204,7 @@ static int sendAllListPackets() {
 }
 
 // step function to let module process and consume all packets on the list
-static void divertConsumeStep() {
+static void divertConsumeStep(void) {
 #ifdef _DEBUG
     DWORD startTick = GetTickCount(), dt;
 #endif
@@ -235,163 +236,294 @@ static void divertConsumeStep() {
 #endif
 }
 
-// periodically try to consume packets to keep the network responsive and not blocked by recv
-static DWORD divertClockLoop(LPVOID arg) {
-    DWORD startTick, stepTick, waitResult;
-    int ix;
-
+// Keep delay/throttle queues moving even when nothing new is being captured.
+static DWORD WINAPI divertClockLoop(LPVOID arg) {
     UNREFERENCED_PARAMETER(arg);
+    while (WaitForSingleObject(stopEvent, CLOCK_WAITMS) == WAIT_TIMEOUT) {
+        DWORD result = WaitForSingleObject(mutex, CLOCK_WAITMS);
+        if (result == WAIT_OBJECT_0) {
+            ++consumeGeneration;
+            divertConsumeStep();
+            ReleaseMutex(mutex);
+        } else if (result != WAIT_TIMEOUT) {
+            if (result == WAIT_ABANDONED) ReleaseMutex(mutex);
+            SetEvent(stopEvent);
+            break;
+        }
+    }
+    return 0;
+}
 
-    for(;;) {
-        // use acquire as wait for yielding thread
-        startTick = GetTickCount();
-        waitResult = WaitForSingleObject(mutex, CLOCK_WAITMS);
-        switch(waitResult) {
-            case WAIT_OBJECT_0:
-                /***************** enter critical region ************************/
+typedef struct {
+    OVERLAPPED overlapped;
+    BOOL pending;
+    UINT received;
+    WINDIVERT_ADDRESS addr;
+    char packet[WINDIVERT_MTU_MAX];
+} PacketRead;
+
+static void passUnchanged(PacketRead *read, UINT length) {
+    if (!WinDivertSend(divertHandle, read->packet, length, NULL, &read->addr))
+        InterlockedExchange16(&sendState, SEND_STATUS_FAIL);
+}
+
+static void consumeRead(PacketRead *read, UINT length) {
+    DWORD result;
+    if (WaitForSingleObject(stopEvent, 0) != WAIT_TIMEOUT ||
+        (processTarget && (!targetAlive() ||
+         !processFilterOwnsPacket(processPid, read->packet, length, &read->addr) || !targetAlive()))) {
+        passUnchanged(read, length);
+        return;
+    }
+    result = WaitForSingleObject(mutex, INFINITE);
+    if (result == WAIT_OBJECT_0) {
+        if (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT && (!processTarget || targetAlive())) {
+            PacketNode *node = createNode(read->packet, length, &read->addr);
+            if (node) {
+                node->captureGeneration = ++consumeGeneration;
+                appendNode(node);
                 divertConsumeStep();
-                /***************** leave critical region ************************/
-                if (!ReleaseMutex(mutex)) {
-                    InterlockedIncrement16(&stopLooping);
-                    LOG("Fatal: Failed to release mutex (%lu)", GetLastError());
-                    ABORT();
-                }
-                // if didn't spent enough time, we sleep on it
-                stepTick = GetTickCount() - startTick;
-                if (stepTick < CLOCK_WAITMS) {
-                    Sleep(CLOCK_WAITMS - stepTick);
-                }
-                break;
-            case WAIT_TIMEOUT:
-                // read loop is processing, so we can skip this run
-                LOG("!!! Skipping one run");
-                Sleep(CLOCK_WAITMS);
-                break;
-            case WAIT_ABANDONED:
-                LOG("Acquired abandoned mutex");
-                InterlockedIncrement16(&stopLooping);
-                break;
-            case WAIT_FAILED:
-                LOG("Acquire failed (%lu)", GetLastError());
-                InterlockedIncrement16(&stopLooping);
-                break;
-        }
-
-        // need to get the lock here
-        if (stopLooping) {
-            int lastSendCount = 0;
-            BOOL closed;
-
-            waitResult = WaitForSingleObject(mutex, INFINITE);
-            switch (waitResult)
-            {
-            case WAIT_ABANDONED:
-            case WAIT_FAILED:
-                LOG("Acquire failed/abandoned mutex (%lu), will still try closing and return", GetLastError());
-            case WAIT_OBJECT_0:
-                /***************** enter critical region ************************/
-                LOG("Read stopLooping, stopping...");
-                // clean up by closing all modules
-                for (ix = 0; ix < MODULE_CNT; ++ix) {
-                    Module *module = modules[ix];
-                    if (*(module->enabledFlag)) {
-                        module->closeDown(head, tail);
-                    } 
-                }
-                LOG("Send all packets upon closing");
-                lastSendCount = sendAllListPackets();
-                LOG("Lastly sent %d packets. Closing...", lastSendCount);
-
-                // terminate recv loop by closing handler. handle related error in recv loop to quit
-                closed = WinDivertClose(divertHandle);
-                assert(closed);
-
-                // release to let read loop exit properly
-                /***************** leave critical region ************************/
-                if (!ReleaseMutex(mutex)) {
-                    LOG("Fatal: Failed to release mutex (%lu)", GetLastError());
-                    ABORT();
-                }
-                return 0;
-                break;
+            } else {
+                passUnchanged(read, length);
             }
+        } else {
+            passUnchanged(read, length);
         }
+        ReleaseMutex(mutex);
+    } else {
+        passUnchanged(read, length);
+        if (result == WAIT_ABANDONED) ReleaseMutex(mutex);
+        SetEvent(stopEvent);
     }
 }
 
-static DWORD divertReadLoop(LPVOID arg) {
-    char packetBuf[MAX_PACKETSIZE];
-    WINDIVERT_ADDRESS addrBuf;
-    UINT readLen;
-    PacketNode *pnode;
-    DWORD waitResult;
+/* Drain already-diverted candidates before closing a filter, so changing
+ * endpoints never drops the tail of the old capture queue. */
+static void retireCapture(HANDLE capture, PacketRead *read) {
+    BOOL shut;
+    UINT length;
+    if (capture == INVALID_HANDLE_VALUE) return;
+    shut = WinDivertShutdown(capture, WINDIVERT_SHUTDOWN_RECV);
+    if (read->pending) {
+        DWORD completed;
+        if (!shut) CancelIoEx(capture, &read->overlapped);
+        if (GetOverlappedResult(capture, &read->overlapped, &completed, TRUE))
+            passUnchanged(read, (UINT)completed);
+        read->pending = FALSE;
+    }
+    if (shut) {
+        while (WinDivertRecv(capture, read->packet, sizeof(read->packet), &length, &read->addr))
+            passUnchanged(read, length);
+    }
+    ResetEvent(ioEvent);
+    if (capture != divertHandle) WinDivertClose(capture);
+}
+
+static HANDLE refreshCapture(HANDLE capture, PacketRead *read) {
+    unsigned count = 0;
+    char *filter = processFilterBuild(processPid, &count);
+    if (!targetAlive()) {
+        free(filter);
+        return capture;
+    }
+    /* Only the capture thread writes these fields during a session. Other
+     * readers get copies under filterLock. */
+    if (filter && processFilterText && strcmp(filter, processFilterText) == 0) {
+        free(filter);
+        return capture;
+    }
+    retireCapture(capture, read);
+    capture = INVALID_HANDLE_VALUE;
+    if (filter && count) {
+        capture = openCapture(filter, WINDIVERT_FLAG_RECV_ONLY);
+        if (capture == INVALID_HANDLE_VALUE) {
+            LOG("Failed to refresh process capture (%lu)", GetLastError());
+            free(filter);
+            filter = NULL;
+        }
+    }
+    publishProcessFilter(filter, count);
+    return capture;
+}
+
+static DWORD WINAPI divertReadLoop(LPVOID arg) {
+    PacketRead read;
+    HANDLE capture = initialCapture;
+    HANDLE waits[] = {stopEvent, ioEvent, processTarget};
+    ULONGLONG nextRefresh = GetTickCount64() + PROCESS_REFRESH_MS;
 
     UNREFERENCED_PARAMETER(arg);
-
-    for(;;) {
-        // each step must fully consume the list
-        assert(isListEmpty()); // FIXME has failed this assert before. don't know why
-        if (!WinDivertRecv(divertHandle, packetBuf, MAX_PACKETSIZE, &readLen, &addrBuf)) {
-            DWORD lastError = GetLastError();
-            if (lastError == ERROR_INVALID_HANDLE || lastError == ERROR_OPERATION_ABORTED) {
-                // treat closing handle as quit
-                LOG("Handle died or operation aborted. Exit loop.");
-                return 0;
+    read.pending = FALSE;
+    while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT) {
+        DWORD delay = INFINITE, result;
+        if (processTarget) {
+            ULONGLONG now;
+            if (!targetAlive()) break;
+            now = GetTickCount64();
+            if (now >= nextRefresh) {
+                capture = refreshCapture(capture, &read);
+                if (!targetAlive()) break;
+                nextRefresh = GetTickCount64() + PROCESS_REFRESH_MS;
             }
-            LOG("Failed to recv a packet. (%lu)", GetLastError());
-            continue;
+            now = GetTickCount64();
+            delay = nextRefresh > now ? (DWORD)(nextRefresh - now) : 0;
         }
-        if (readLen > MAX_PACKETSIZE) {
-            // don't know how this can happen
-            LOG("Internal Error: DivertRecv truncated recv packet."); 
-        }
-
-        //dumpPacket(packetBuf, readLen, &addrBuf);  
-
-        waitResult = WaitForSingleObject(mutex, INFINITE);
-        switch(waitResult) {
-            case WAIT_OBJECT_0:
-                /***************** enter critical region ************************/
-                if (stopLooping) {
-                    LOG("Lost last recved packet but user stopped. Stop read loop.");
-                    /***************** leave critical region ************************/
-                    if (!ReleaseMutex(mutex)) {
-                        LOG("Fatal: Failed to release mutex on stopping (%lu). Will stop anyway.", GetLastError());
-                    }
-                    return 0;
-                }
-                // create node and put it into the list
-                pnode = createNode(packetBuf, readLen, &addrBuf);
-                appendNode(pnode);
-                divertConsumeStep();
-                /***************** leave critical region ************************/
-                if (!ReleaseMutex(mutex)) {
-                    LOG("Fatal: Failed to release mutex (%lu)", GetLastError());
-                    ABORT();
-                }
-                break;
-            case WAIT_TIMEOUT:
-                LOG("Acquire timeout, dropping one read packet");
+        if (capture != INVALID_HANDLE_VALUE && !read.pending) {
+            memset(&read.overlapped, 0, sizeof(read.overlapped));
+            ResetEvent(ioEvent);
+            read.overlapped.hEvent = ioEvent;
+            if (WinDivertRecvEx(capture, read.packet, sizeof(read.packet), &read.received, 0,
+                                &read.addr, NULL, &read.overlapped)) {
+                consumeRead(&read, read.received);
                 continue;
-                break;
-            case WAIT_ABANDONED:
-                LOG("Acquire abandoned.");
-                return 0;
-            case WAIT_FAILED:
-                LOG("Acquire failed.");
-                return 0;
+            }
+            if (GetLastError() != ERROR_IO_PENDING) {
+                if (!processTarget) break;
+                retireCapture(capture, &read);
+                capture = INVALID_HANDLE_VALUE;
+                publishProcessFilter(NULL, 0);
+                continue;
+            }
+            read.pending = TRUE;
+        }
+        result = WaitForMultipleObjects(processTarget ? 3 : 2, waits, FALSE, delay);
+        if (result == WAIT_OBJECT_0 + 1 && read.pending) {
+            DWORD received;
+            read.pending = FALSE;
+            if (GetOverlappedResult(capture, &read.overlapped, &received, FALSE)) {
+                consumeRead(&read, (UINT)received);
+            } else {
+                if (!processTarget) break;
+                retireCapture(capture, &read);
+                capture = INVALID_HANDLE_VALUE;
+                publishProcessFilter(NULL, 0);
+            }
+        } else if (result != WAIT_TIMEOUT) {
+            break;
         }
     }
+    retireCapture(capture, &read);
+    SetEvent(stopEvent);
+    return 0;
 }
 
-void divertStop() {
-    HANDLE threads[2];
-    threads[0] = loopThread;
-    threads[1] = clockThread;
+static void resetSession(void) {
+    if (divertHandle != INVALID_HANDLE_VALUE) WinDivertClose(divertHandle);
+    if (loopThread) CloseHandle(loopThread);
+    if (clockThread) CloseHandle(clockThread);
+    if (mutex) CloseHandle(mutex);
+    if (ioEvent) CloseHandle(ioEvent);
+    if (stopEvent) CloseHandle(stopEvent);
+    divertHandle = initialCapture = INVALID_HANDLE_VALUE;
+    loopThread = clockThread = mutex = ioEvent = stopEvent = processTarget = NULL;
+    processPid = 0;
+    consumeGeneration = 0;
+    publishProcessFilter(NULL, 0);
+}
 
-    LOG("Stopping...");
-    InterlockedIncrement16(&stopLooping);
-    WaitForMultipleObjects(2, threads, TRUE, INFINITE);
+static void flushModules(void) {
+    ++consumeGeneration;
+    for (int ix = 0; ix < MODULE_CNT; ++ix) {
+        Module *module = modules[ix];
+        if (module->lastEnabled) {
+            module->closeDown(head, tail);
+            module->lastEnabled = 0;
+        }
+    }
+    sendAllListPackets();
+}
 
-    LOG("Successfully waited threads and stopped.");
+static int startSession(const char *manualFilter, DWORD pid, HANDLE target, char buf[]) {
+    unsigned count = 0;
+    char *filter = NULL;
+    if (stopEvent) {
+        strcpy(buf, "Filtering is already active.");
+        return FALSE;
+    }
+    if (target) {
+        if (!pid || WaitForSingleObject(target, 0) != WAIT_TIMEOUT) {
+            strcpy(buf, "Selected process is no longer running.");
+            return FALSE;
+        }
+        filter = processFilterBuild(pid, &count);
+        if (!filter) {
+            strcpy(buf, "Could not build a safe process filter. No packets intercepted.");
+            return FALSE;
+        }
+    }
+
+    initPacketNodeList();
+    for (int ix = 0; ix < MODULE_CNT; ++ix) modules[ix]->lastEnabled = 0;
+    mutex = CreateMutex(NULL, FALSE, NULL);
+    ioEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    stopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!mutex || !ioEvent || !stopEvent) {
+        strcpy(buf, "Failed to initialize filtering workers.");
+        goto fail;
+    }
+    if (target) {
+        processTarget = target;
+        processPid = pid;
+        divertHandle = WinDivertOpen("false", WINDIVERT_LAYER_NETWORK, DIVERT_PRIORITY - 1, WINDIVERT_FLAG_SEND_ONLY);
+        if (divertHandle == INVALID_HANDLE_VALUE) goto deviceError;
+        if (count) {
+            initialCapture = openCapture(filter, WINDIVERT_FLAG_RECV_ONLY);
+            if (initialCapture == INVALID_HANDLE_VALUE) goto deviceError;
+        }
+        publishProcessFilter(filter, count);
+        filter = NULL;
+    } else {
+        divertHandle = initialCapture = openCapture(manualFilter, 0);
+        if (divertHandle == INVALID_HANDLE_VALUE) goto deviceError;
+    }
+
+    /* If the read thread cannot start, the clock is joined before cleaning up
+     * the native handles. No packet-reading worker is left behind. */
+    clockThread = CreateThread(NULL, 0, divertClockLoop, NULL, 0, NULL);
+    if (clockThread) loopThread = CreateThread(NULL, 0, divertReadLoop, NULL, 0, NULL);
+    if (!loopThread) {
+        strcpy(buf, "Failed to start filtering workers.");
+        SetEvent(stopEvent);
+        if (clockThread) WaitForSingleObject(clockThread, INFINITE);
+        if (initialCapture != INVALID_HANDLE_VALUE) {
+            PacketRead read;
+            read.pending = FALSE;
+            retireCapture(initialCapture, &read);
+        }
+        flushModules();
+        goto fail;
+    }
+    return TRUE;
+
+deviceError:
+    if (!target && GetLastError() == ERROR_INVALID_PARAMETER) {
+        strcpy(buf, "Failed to start filtering: filter syntax error.");
+    } else {
+        sprintf(buf, "Could not open WinDivert (code: %lu). Run clumsy as Administrator.", GetLastError());
+    }
+fail:
+    free(filter);
+    resetSession();
+    return FALSE;
+}
+
+int divertStart(const char *filter, char buf[]) {
+    return startSession(filter, 0, NULL, buf);
+}
+
+int divertStartProcess(DWORD pid, HANDLE process, char buf[]) {
+    if (!process) {
+        strcpy(buf, "Selected process is no longer available.");
+        return FALSE;
+    }
+    return startSession(NULL, pid, process, buf);
+}
+
+void divertStop(void) {
+    if (!stopEvent) return;
+    SetEvent(stopEvent);
+    WaitForSingleObject(loopThread, INFINITE);
+    WaitForSingleObject(clockThread, INFINITE);
+    flushModules();
+    resetSession();
 }

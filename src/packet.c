@@ -18,10 +18,16 @@ void initPacketNodeList() {
 //       just not sure I can write a better memory allocator
 PacketNode* createNode(char* buf, UINT len, WINDIVERT_ADDRESS *addr) {
     PacketNode *newNode = (PacketNode*)malloc(sizeof(PacketNode));
+    if (newNode == NULL) return NULL;
     newNode->packet = (char*)malloc(len);
+    if (newNode->packet == NULL) {
+        free(newNode);
+        return NULL;
+    }
     memcpy(newNode->packet, buf, len);
     newNode->packetLen = len;
     memcpy(&(newNode->addr), addr, sizeof(WINDIVERT_ADDRESS));
+    newNode->captureGeneration = 0;
     newNode->next = newNode->prev = NULL;
     return newNode;
 }

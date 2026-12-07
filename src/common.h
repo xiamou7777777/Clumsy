@@ -98,6 +98,7 @@ typedef struct _NODE {
     UINT packetLen;
     WINDIVERT_ADDRESS addr;
     DWORD timestamp; // ! timestamp isn't filled when creating node since it's only needed for lag
+    UINT64 captureGeneration; // identify packets released after a module buffered them
     struct _NODE *prev, *next;
 } PacketNode;
 
@@ -160,7 +161,11 @@ void showStatus(const char* line);
 
 // WinDivert
 int divertStart(const char * filter, char buf[]);
-void divertStop();
+// The caller keeps the process handle open until divertStop() completes.
+int divertStartProcess(DWORD pid, HANDLE process, char buf[]);
+char *divertGetProcessFilter(unsigned *endpointCount, BOOL *processExited);
+BOOL divertIsRunning(void);
+void divertStop(void);
 
 // utils
 // STR to convert int macro to string

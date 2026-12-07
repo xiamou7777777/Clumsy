@@ -1,5 +1,7 @@
 CLUMSY_ICON ICON "clumsy-icon.ico"  /* the first icon will also defines the executable icon in Explorer */
 
+#include "process_picker_ids.h"
+
 /****************************************************/
 /* Used by IupFileDlg when SHOWPREVIEW=Yes */
 
@@ -19,6 +21,22 @@ STYLE WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | DS_3DLOOK | DS_CONTROL
 FONT 8, "MS Shell Dlg"
 BEGIN
   CONTROL  "", IUP_PREVIEWCANVAS, "STATIC", SS_OWNERDRAW, 70, 0, 120, 90, WS_EX_STATICEDGE
+END
+
+/* Choose Process: DS_CENTER | DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU. */
+IDD_PROCESS_PICKER DIALOGEX 0, 0, 430, 280
+STYLE 0x80C808C0
+CAPTION "Choose a process"
+FONT 9, "Segoe UI", 400, 0, 1
+BEGIN
+  LTEXT "&Search:", -1, 12, 14, 37, 10
+  EDITTEXT IDC_PROCESS_SEARCH, 51, 11, 305, 15, 0x0080
+  PUSHBUTTON "&Refresh", IDC_PROCESS_REFRESH, 365, 10, 53, 17
+  // LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | WS_TABSTOP | WS_BORDER
+  CONTROL "", IDC_PROCESS_RESULTS, "SysListView32", 0x0081004D, 12, 34, 406, 204
+  LTEXT "", IDC_PROCESS_STATUS, 12, 245, 406, 10
+  DEFPUSHBUTTON "Se&lect", 1, 297, 257, 58, 16
+  PUSHBUTTON "Cancel", 2, 360, 257, 58, 16
 END
 
 
